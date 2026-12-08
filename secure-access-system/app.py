@@ -5,22 +5,25 @@ from flask import Flask
 from flask_jwt_extended import JWTManager
 from flask_login import LoginManager
 from config import Config
-from models import db, User, Door, Zone, AccessLog, AccessLogArchive
+from models import db, User, Door, Zone, AccessLog, AccessLogArchive, add_missing_columns, seal_existing_logs
 from routes.web import access_bp, web_bp
+from routes.visitors import visitors_bp
+from routes.desk import desk_bp
+from routes.services import services_bp
 from routes.auth import auth_bp
 from routes.users import users_bp
 from routes.protected import protected_bp
-from routes.dashboard import dashboard_bp
 import secrets
 from apscheduler.schedulers.background import BackgroundScheduler
 from datetime import datetime, timedelta
-import subprocess
+from flask import current_app
+from scripts.backup import backup_database
 
 scheduler = BackgroundScheduler()
 
 
 def archive_old_logs():
-    cutoff = datetime.utcnow() - timedelta(days=90)   # adjust retention period
+    cutoff = datetime.utcnow() - timedelta(days=current_app.config["LOG_RETENTION_DAYS"])
     old_logs = AccessLog.query.filter(AccessLog.timestamp < cutoff).all()
 
     for log in old_logs:
@@ -40,15 +43,23 @@ def archive_old_logs():
 
     db.session.commit()
     print(f"Archived {len(old_logs)} old access logs.")
+    return len(old_logs)
 
 
 def backup_task():
-    subprocess.run(['python', 'scripts/backup.py'])
+    return backup_database(db.engine.url.database, current_app.config["BACKUP_DIR"], current_app.config["BACKUP_KEEP"])
+
+
+def run_in_context(app, job):
+    with app.app_context():
+        job()
 
 
 def create_app(config=Config):
     app = Flask(__name__, template_folder='templates')
     app.config.from_object(config)
+    if not app.config.get("ENCRYPTION_KEY"):
+        raise RuntimeError("ENCRYPTION_KEY must be set when APP_ENV=production")
 
     # Initialize Extensions
     db.init_app(app)
@@ -68,12 +79,16 @@ def create_app(config=Config):
     app.register_blueprint(protected_bp)
     app.register_blueprint(web_bp)
     app.register_blueprint(access_bp)
-    app.register_blueprint(dashboard_bp)
+    app.register_blueprint(visitors_bp)
+    app.register_blueprint(desk_bp)
+    app.register_blueprint(services_bp)
 
     # Database Setup + Seeding
     with app.app_context():
         db.create_all()
-        if app.config.get("TESTING"):
+        add_missing_columns()
+        seal_existing_logs()
+        if app.config.get("TESTING") or app.config.get("APP_ENV") == "production":
             return app
 
         # ----- Users -----
@@ -218,8 +233,8 @@ def create_app(config=Config):
                 print("ℹ️ Test resident already in Ground zone")
 
         # ----- Scheduler Jobs -----
-        scheduler.add_job(func=archive_old_logs, trigger="interval", days=1)
-        scheduler.add_job(func=backup_task, trigger="interval", days=1)
+        scheduler.add_job(func=run_in_context, args=[app, archive_old_logs], trigger="interval", days=1)
+        scheduler.add_job(func=run_in_context, args=[app, backup_task], trigger="interval", days=1)
 
         if not scheduler.running:
             scheduler.start()

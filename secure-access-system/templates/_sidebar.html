@@ -1,33 +1,96 @@
-<div class="p-3">
-    <h4 class="text-center mb-4">🏢 {{ session.user_role|title }}</h4>
-    <hr>
-    <a href="{{ url_for('web.dashboard') }}"><i class="bi bi-speedometer2"></i> Dashboard</a>
+{% set role = session.user_role %}
+{% set staff = role in ['management', 'concierge'] %}
+{% set management = role == 'management' %}
+{% set sections = [
+    ('Overview', [
+        ('web.dashboard', 'speedometer2' if management else 'display' if staff else 'house', 'Dashboard' if management else 'Front Desk' if staff else 'Home', True),
+        ('web.concierge_dashboard', 'broadcast', 'Live Activity', staff),
+        ('web.incident_list', 'bell', 'Incidents', staff),
+        ('web.door_controls', 'unlock', 'Door Controls', staff),
+        ('web.simulate', 'door-open', 'Access', role in ['resident', 'guest', 'cleaner']),
+        ('web.my_incidents', 'clock-history', 'Access History', not staff)
+    ]),
+    ('Visitors', [
+        ('visitors.passes', 'qr-code', 'Pass Check' if staff else 'Visitor Passes', staff or role == 'resident'),
+        ('visitors.lobby', 'bell', 'Lobby Requests', staff or role == 'resident'),
+        ('visitors.parking', 'car-front', 'Visitor Parking', staff or role == 'resident'),
+        ('visitors.watchlist', 'shield-x', 'Watchlist', staff)
+    ]),
+    ('Front Desk', [
+        ('desk.packages', 'box-seam', 'Packages', staff),
+        ('desk.shift_log', 'journal-text', 'Shift Log', staff),
+        ('desk.keys', 'key', 'Keys', staff),
+        ('desk.lost_found', 'umbrella', 'Lost & Found', staff or role == 'resident')
+    ]),
+    ('Services', [
+        ('services.announcements', 'megaphone', 'Announcements', staff or role == 'resident'),
+        ('services.maintenance', 'tools', 'Maintenance', staff or role == 'resident'),
+        ('services.amenities', 'calendar-check', 'Amenities', staff or role == 'resident'),
+        ('services.moves', 'truck', 'Moves', staff or role == 'resident')
+    ]),
+    ('Manage', [
+        ('web.users_list', 'people', 'Users', staff),
+        ('web.create_user', 'person-plus', 'Create User', staff),
+        ('web.list_doors', 'door-closed', 'Doors', management),
+        ('web.list_zones', 'grid', 'Zones', management),
+        ('web.emergency_override', 'exclamation-octagon', 'Emergency Override', management)
+    ]),
+    ('Records', [
+        ('web.incidents', 'journal-text', 'Access Logs', management),
+        ('web.audit_logs', 'journal-check', 'Audit Log', management)
+    ])
+] %}
+<nav class="app-nav" aria-label="Main navigation">
+    <a class="app-brand" href="{{ url_for('web.dashboard') }}"><i class="bi bi-shield-lock-fill"></i><span>Gatekeeper</span></a>
 
-    {% if session.user_role in ['management', 'concierge'] %}
-    <a href="{{ url_for('web.users_list') }}"><i class="bi bi-people"></i> Users</a>
-    <a href="{{ url_for('web.create_user') }}"><i class="bi bi-person-plus"></i> Create User</a>
-    <a href="{{ url_for('web.incident_list') }}">
-        <i class="bi bi-exclamation-triangle"></i> Incidents
-    </a>
-    <a href="{{ url_for('web.emergency_override') }}">
-        <i class="bi bi-shield-exclamation"></i> Emergency Override
-    </a>
+    <div class="dropdown app-account">
+        <button class="app-account-button" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+            <span class="app-avatar">{{ (session.user_name or '?')[:1] }}</span>
+            <span class="app-account-text"><span class="app-account-name">{{ session.user_name }}</span><span class="app-account-role">{{ role|title }}</span></span>
+            <i class="bi bi-chevron-down app-chevron"></i>
+        </button>
+        <ul class="dropdown-menu">
+            <li><a class="dropdown-item" href="{{ url_for('web.profile') }}"><i class="bi bi-person-circle"></i>Profile</a></li>
+            <li><a class="dropdown-item" href="{{ url_for('web.reset_password') }}"><i class="bi bi-key"></i>Change Password</a></li>
+            {% if demo_accounts %}
+            <li><hr class="dropdown-divider"></li>
+            <li><h6 class="dropdown-header">Switch demo account</h6></li>
+            {% for account in demo_accounts if account.id != session.user_id %}
+            <li><form method="POST" action="{{ url_for('web.switch_account', user_id=account.id) }}"><button type="submit" class="dropdown-item"><i class="bi bi-person-badge"></i>{{ account.first_name }} {{ account.last_name }} <small class="text-muted ms-auto">{{ account.role|title }}{% if account.unit_number %} · {{ account.unit_number }}{% endif %}</small></button></form></li>
+            {% endfor %}
+            {% endif %}
+            <li><hr class="dropdown-divider"></li>
+            <li><a class="dropdown-item text-danger" href="{{ url_for('web.logout') }}"><i class="bi bi-box-arrow-right"></i>Sign Out</a></li>
+        </ul>
+    </div>
+
+    {% for title, links in sections %}
+    {% set visible = links|selectattr('3')|list %}
+    {% if visible %}
+    {% set section_id = 'nav-' ~ title|lower %}
+    <button class="app-nav-section" type="button" data-bs-toggle="collapse" data-bs-target="#{{ section_id }}" aria-expanded="true" aria-controls="{{ section_id }}">
+        {{ title }}<i class="bi bi-chevron-down app-chevron"></i>
+    </button>
+    <div class="collapse show app-nav-group" id="{{ section_id }}">
+        {% for endpoint, icon, label, _ in visible %}
+        <a class="app-nav-link{{ ' active' if request.endpoint == endpoint }}" href="{{ url_for(endpoint) }}"><i class="bi bi-{{ icon }}"></i>{{ label }}{% if endpoint == 'visitors.lobby' and lobby_badge %}<span class="nav-badge">{{ lobby_badge }}</span>{% endif %}</a>
+        {% endfor %}
+    </div>
     {% endif %}
-
-    
-
-    {% if session.user_role == 'management' %}
-    <a href="{{ url_for('web.list_zones') }}"><i class="bi bi-grid-3x3-gap-fill"></i> Zones</a>
-    <a href="{{ url_for('web.list_doors') }}"><i class="bi bi-door-open"></i> Doors</a>
-    <a href="{{ url_for('web.incidents') }}"><i class="bi bi-exclamation-triangle"></i> Incidents</a>
-    {% endif %}
-
-    {% if session.user_role == 'resident' %}
-    <a href="{{ url_for('web.simulate') }}"><i class="bi bi-door-open"></i> Access Simulation</a>
-    {% endif %}
-
-    <a href="{{ url_for('web.profile') }}"><i class="bi bi-person-circle"></i> Profile</a>
-    <a href="{{ url_for('web.reset_password') }}"><i class="bi bi-key"></i> Reset Password</a>
-    <hr>
-    <a href="{{ url_for('web.logout') }}" class="text-warning"><i class="bi bi-box-arrow-left"></i> Logout</a>
-</div>
+    {% endfor %}
+</nav>
+<script>
+    document.querySelectorAll('.app-nav-group').forEach(group => {
+        const key = 'gk-' + group.id;
+        const toggle = document.querySelector(`[data-bs-target="#${group.id}"]`);
+        let collapsed = false;
+        try { collapsed = localStorage.getItem(key) === 'closed'; } catch (e) {}
+        if (collapsed && !group.querySelector('.active')) {
+            group.classList.remove('show');
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.classList.add('collapsed');
+        }
+        group.addEventListener('hide.bs.collapse', () => { try { localStorage.setItem(key, 'closed'); } catch (e) {} });
+        group.addEventListener('show.bs.collapse', () => { try { localStorage.setItem(key, 'open'); } catch (e) {} });
+    });
+</script>

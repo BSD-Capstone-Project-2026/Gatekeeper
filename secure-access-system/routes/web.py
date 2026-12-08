@@ -6,46 +6,20 @@ from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identi
 import secrets
 import string
 from routes.decorators import role_required
-from collections import defaultdict
 from datetime import datetime, timedelta
 import re
+import socket
 import time
 from datetime import datetime, timedelta
-from models import Incident
+from models import Amenity, Announcement, Incident, MoveRequest, Notification, Package, RateLimitBlock, ShiftLogEntry, active_booking
+from utils.notifications import notify, send_email
+from utils.log_integrity import verify_log_chain
+from utils.proximity import on_building_network, issue_proximity_token, proximity_verified
 
 # Blueprint for access API (door/elevator)
 access_bp = Blueprint('access', __name__, url_prefix='/api/access')
 start_time = time.time()
 web_bp = Blueprint("web", __name__)
-
-class RateLimiter:
-    def __init__(self, max_attempts=5, window_seconds=60, block_seconds=300):
-        self.max_attempts = max_attempts
-        self.window_seconds = window_seconds
-        self.block_seconds = block_seconds
-        self.attempts = defaultdict(list)  # key: user_id:door_id, value: list of timestamps
-
-    def is_allowed(self, user_id, door_id):
-        key = f"{user_id}:{door_id}"
-        now = datetime.utcnow()
-        # Remove old attempts outside the window
-        self.attempts[key] = [ts for ts in self.attempts[key] if now - ts < timedelta(seconds=self.window_seconds)]
-        if len(self.attempts[key]) >= self.max_attempts:
-            # Check if block period has passed
-            oldest = min(self.attempts[key])
-            if now - oldest < timedelta(seconds=self.block_seconds):
-                return False, f"Rate limit exceeded. Too many attempts. Try again later."
-            else:
-                # Reset after block period
-                self.attempts[key] = []
-        return True, None
-
-    def record_attempt(self, user_id, door_id):
-        key = f"{user_id}:{door_id}"
-        self.attempts[key].append(datetime.utcnow())
-
-# Create a global instance
-rate_limiter = RateLimiter()
 
 # Login required decorator (using sessions)
 def login_required(f):
@@ -56,6 +30,70 @@ def login_required(f):
             return redirect(url_for('web.login'))
         return f(*args, **kwargs)
     return decorated_function
+
+DEMO_DOMAIN = "gatekeeper.demo"
+
+BACKGROUND_ENDPOINTS = {"web.health", "web.recent_logs", "static", "visitors.lobby_feed"}
+
+@web_bp.before_app_request
+def enforce_session_timeout():
+    if 'user_id' not in session:
+        return None
+    now = time.time()
+    if now - session.get('last_activity', now) > current_app.config["SESSION_TIMEOUT_MINUTES"] * 60:
+        session.clear()
+        if request.path.startswith('/api/'):
+            return jsonify({"error": "Session expired"}), 401
+        return redirect(url_for('web.login', expired=1))
+    if request.endpoint not in BACKGROUND_ENDPOINTS:
+        session['last_activity'] = now
+
+def filter_by_dates(query, column, start_date, end_date):
+    errors = []
+    if start_date:
+        try:
+            query = query.filter(column >= datetime.strptime(start_date, '%Y-%m-%d'))
+        except ValueError:
+            errors.append("Invalid start date format. Use YYYY-MM-DD.")
+    if end_date:
+        try:
+            query = query.filter(column <= datetime.strptime(end_date + ' 23:59:59', '%Y-%m-%d %H:%M:%S'))
+        except ValueError:
+            errors.append("Invalid end date format. Use YYYY-MM-DD.")
+    return query, errors
+
+CREATABLE_ROLES = {'management': ['concierge', 'resident', 'guest', 'cleaner'], 'concierge': ['resident', 'guest']}
+DOOR_ROLES = {'main': {'resident', 'concierge', 'management', 'guest', 'cleaner'}, 'common': {'concierge', 'management', 'cleaner'}}
+
+def failure_summary(log):
+    if log.success:
+        return "Success"
+    if log.failure_reason:
+        return log.failure_reason
+    reasons = [label for ok, label in ((log.wifi_verified, "network not trusted"), (log.proximity_verified, "proximity not verified")) if not ok]
+    return ", ".join(reasons) or "permission denied"
+
+def rate_limit_error(user_id, door_id):
+    cfg = current_app.config
+    now = datetime.utcnow()
+    blocked = RateLimitBlock.query.filter(RateLimitBlock.user_id == user_id, RateLimitBlock.door_id == door_id,
+                                          RateLimitBlock.blocked_until > now).first()
+    recent = AccessLog.query.filter(AccessLog.user_id == user_id, AccessLog.door_id == door_id,
+                                    AccessLog.timestamp >= now - timedelta(seconds=cfg["RATE_LIMIT_WINDOW_SECONDS"])).count()
+    if not blocked and recent >= cfg["RATE_LIMIT_ATTEMPTS"]:
+        db.session.add(RateLimitBlock(user_id=user_id, door_id=door_id, blocked_until=now + timedelta(seconds=cfg["RATE_LIMIT_BLOCK_SECONDS"])))
+        db.session.commit()
+        blocked = True
+    return "Rate limit exceeded. Too many attempts. Try again later." if blocked else None
+
+def account_status_error(user):
+    if not user.is_active:
+        return "account inactive"
+    if user.is_locked:
+        return "account locked"
+    if user.role == 'guest' and (not user.access_expires_at or user.access_expires_at < datetime.utcnow()):
+        return "guest access expired"
+    return None
 
 # Helper functions for password and username generation
 def generate_password(length=10):
@@ -79,7 +117,8 @@ def home():
 @web_bp.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "GET":
-        return render_template("login.html", success="Password updated. Please log in." if request.args.get("reset") else None)
+        return render_template("login.html", success="Password updated. Please log in." if request.args.get("reset") else None,
+                               error="Session expired due to inactivity. Please log in again." if request.args.get("expired") else None)
 
     email = request.form.get("email")
     password = request.form.get("password")
@@ -108,24 +147,84 @@ def login():
     # Successful login
     user.failed_login_attempts = 0
     db.session.commit()
-    
-    access_token = create_access_token(
-        identity=str(user.id),
-        additional_claims={"role": user.role}
-    )
-    
+    start_session(user)
+    return redirect(url_for("web.dashboard"))
+
+
+def start_session(user):
+    session.clear()
     session['user_id'] = user.id
     session['user_role'] = user.role
     session['user_name'] = f"{user.first_name} {user.last_name}"
     session['user_email'] = user.email
-    session['jwt_token'] = access_token
-    
+    session['jwt_token'] = create_access_token(identity=str(user.id), additional_claims={"role": user.role})
+    session['last_activity'] = time.time()
+
+
+def demo_switching_enabled():
+    return current_app.config.get("APP_ENV") == "development"
+
+
+@web_bp.app_context_processor
+def inject_demo_accounts():
+    if not demo_switching_enabled() or 'user_id' not in session:
+        return {"demo_accounts": []}
+    return {"demo_accounts": User.query.filter(User.email.like(f"%@{DEMO_DOMAIN}"), User.is_active == True)
+            .order_by(User.role, User.first_name).all()}
+
+
+@web_bp.route("/dev/switch-account/<int:user_id>", methods=["POST"])
+@login_required
+def switch_account(user_id):
+    user = User.query.get_or_404(user_id)
+    if not demo_switching_enabled() or not user.email.endswith(f"@{DEMO_DOMAIN}"):
+        return render_template("error.html", error="Account switching is only available for demo accounts in development."), 403
+    start_session(user)
     return redirect(url_for("web.dashboard"))
+
+
+@web_bp.route("/concierge")
+@login_required
+@role_required('management', 'concierge')
+def concierge_dashboard():
+    return render_template("concierge_dashboard.html")
+
+
+@web_bp.route("/api/recent-logs")
+@login_required
+@role_required('management', 'concierge')
+def recent_logs():
+    query = db.session.query(AccessLog, User, Door).outerjoin(User, AccessLog.user_id == User.id).outerjoin(Door, AccessLog.door_id == Door.id)
+    since = request.args.get('since')
+    if since:
+        try:
+            query = query.filter(AccessLog.timestamp > datetime.fromisoformat(since.rstrip('Z')))
+        except ValueError:
+            return jsonify({"error": "Invalid 'since' timestamp"}), 400
+    rows = query.order_by(AccessLog.timestamp.desc()).limit(50).all()
+    return jsonify({
+        "cursor": rows[0][0].timestamp.isoformat() + "Z" if rows else since or datetime.utcnow().isoformat() + "Z",
+        "logs": [{
+            "timestamp": log.timestamp.isoformat() + "Z",
+            "user_name": f"{user.first_name} {user.last_name}" if user else "Unknown",
+            "door_name": door.name if door else "Unknown",
+            "success": bool(log.success),
+            "failure_reason": log.failure_reason or ""
+        } for log, user, door in rows]
+    })
 
 @web_bp.route("/dashboard")
 @login_required
 def dashboard():
-    users = User.query.order_by(User.created_at.desc()).all()
+    role = session.get('user_role')
+    if role == 'concierge':
+        return front_desk()
+    if role != 'management':
+        return member_home()
+    users = User.query.order_by(User.created_at.desc()).limit(5).all()
+    open_incidents = Incident.query.filter_by(status='open').order_by(Incident.created_at.desc()).all()
+    activity = db.session.query(AccessLog, User, Door).outerjoin(User, AccessLog.user_id == User.id).outerjoin(
+        Door, AccessLog.door_id == Door.id).order_by(AccessLog.timestamp.desc()).limit(6).all()
     total_users = User.query.count()
     active_users = User.query.filter_by(is_active=True).count()
     locked_users = User.query.filter_by(is_locked=True).count()
@@ -137,6 +236,8 @@ def dashboard():
     return render_template(
         "dashboard.html",
         users=users,
+        open_incidents=open_incidents,
+        activity=activity,
         total_users=total_users,
         active_users=active_users,
         locked_users=locked_users,
@@ -145,60 +246,79 @@ def dashboard():
         user_name=user_name
     )
 
+def front_desk():
+    today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    todays_logs = AccessLog.query.filter(AccessLog.timestamp >= today)
+    doors = Door.query.filter(Door.door_type.in_(['main', 'common']), Door.is_active == True).order_by(Door.name).all()
+    return render_template(
+        "front_desk.html",
+        open_incidents=Incident.query.filter_by(status='open').order_by(Incident.created_at.desc()).all(),
+        doors=doors,
+        unlocked_count=Door.query.filter_by(is_locked=False).count(),
+        entries_today=todays_logs.filter(AccessLog.success == True).count(),
+        denied_today=todays_logs.filter(AccessLog.success == False).count(),
+        todays_moves=MoveRequest.query.filter_by(status='Approved', move_date=datetime.now().date()).order_by(MoveRequest.slot).all(),
+        handovers=ShiftLogEntry.query.filter(ShiftLogEntry.is_handover == True, ShiftLogEntry.acknowledged_at.is_(None),
+                                             ShiftLogEntry.author_id != session['user_id']).order_by(ShiftLogEntry.created_at).all(),
+        watchlist_alerts=AuditLog.query.filter(AuditLog.action == 'watchlist_blocked',
+                                               AuditLog.timestamp >= datetime.utcnow() - timedelta(hours=24))
+        .order_by(AuditLog.timestamp.desc()).all()
+    )
+
+
+def member_home():
+    user = User.query.get(session['user_id'])
+    activity = db.session.query(AccessLog, Door).outerjoin(Door, AccessLog.door_id == Door.id).filter(
+        AccessLog.user_id == user.id).order_by(AccessLog.timestamp.desc()).limit(5).all()
+    notifications = Notification.query.filter_by(user_id=user.id).order_by(Notification.created_at.desc()).limit(3).all()
+    packages = Package.query.filter_by(unit_number=user.unit_number, picked_up_at=None).order_by(Package.logged_at).all() if user.unit_number else []
+    notices = [a for a in Announcement.query.order_by(Announcement.created_at.desc())
+               if a.is_current and a.reaches(user) and not a.read_by(user.id)] if user.role == 'resident' else []
+    return render_template("home.html", user=user, activity=activity, notifications=notifications, packages=packages, notices=notices,
+                           unread=Notification.query.filter_by(user_id=user.id, is_read=False).count())
+
+
 # Add near the elevator endpoint in routes/web.py
 
 @access_bp.route('/request', methods=['POST'])
 @jwt_required()
 def request_access():
     data = request.get_json()
-    print("🔑 /request called with data:", data)
-
     if not data:
         return jsonify({"error": "No data provided"}), 400
 
     door_id = data.get('door_id')
-    wifi_ssid = data.get('wifi_ssid')
-    proximity = data.get('proximity', False)
-
-    print(f"door_id={door_id}, wifi={wifi_ssid}, proximity={proximity}")
 
     user_id = get_jwt_identity()
     user = User.query.get(user_id)
-    print(f"user: {user.username}, role={user.role}, unit={user.unit_number}")
 
     if not user:
         return jsonify({"error": "User not found"}), 404
 
     door = Door.query.get(door_id)
     if not door:
-        print(f"❌ Door {door_id} not found in DB")
         return jsonify({"error": "Door not found"}), 404
 
-    print(f"door: {door.name}, type={door.door_type}, assoc_unit={door.associated_unit}")
+    status_error = account_status_error(user)
+    if status_error:
+        db.session.add(AccessLog(user_id=user.id, door_id=door.id, success=False, failure_reason=status_error,
+                                 ip_address=request.remote_addr, user_agent=request.headers.get('User-Agent')))
+        db.session.commit()
+        return jsonify({"error": "Access denied", "access_granted": False}), 403
 
-    # Rate limiting check (before processing)
-    allowed, message = rate_limiter.is_allowed(user.id, door.id)
-    if not allowed:
-        return jsonify({"error": message, "access_granted": False}), 429
+    rate_error = rate_limit_error(user.id, door.id)
+    if rate_error:
+        return jsonify({"error": rate_error, "access_granted": False}), 429
 
-    # Simulated Wi-Fi check
-    BUILDING_WIFI = "Avengers-x"
-    wifi_ok = (wifi_ssid == BUILDING_WIFI)
-
-    # Simulated proximity
-    proximity_ok = bool(proximity)
+    wifi_ok = on_building_network(request.remote_addr)
+    proximity_ok = proximity_verified(data.get('proximity_token'), door.id)
 
     # Determine if user is allowed by role/unit
-    permission = False
-    if door.door_type == 'main' and user.role in ['resident', 'concierge', 'management']:
-        permission = True
-        print("✅ main door allowed")
-    elif door.door_type == 'unit' and door.associated_unit == user.unit_number:
-        permission = True
-        print("✅ unit door allowed (unit matches)")
-    elif door.door_type == 'common' and user.role in ['concierge', 'management']:
-        permission = True
-        print("✅ common door allowed")
+    permission = user.role in DOOR_ROLES.get(door.door_type, set()) or (
+        door.door_type == 'unit' and user.role == 'resident' and door.associated_unit == user.unit_number)
+    amenity_door = user.role == 'resident' and Amenity.query.filter_by(door_id=door.id).first() is not None
+    if amenity_door:
+        permission = active_booking(user, door) is not None
 
     # Zone check
     zone_ok = True
@@ -206,20 +326,18 @@ def request_access():
         user_zone_ids = [z.id for z in user.zones]
         if door.zone_id not in user_zone_ids:
             zone_ok = False
-            print("❌ zone not allowed")
 
     # Final decision
     success = permission and wifi_ok and proximity_ok and zone_ok
-    print(f"permission={permission}, wifi_ok={wifi_ok}, proximity_ok={proximity_ok}, zone_ok={zone_ok} => success={success}")
 
     reasons = []
     if not success:
         if not permission:
-            reasons.append("permission denied")
+            reasons.append("No active booking" if amenity_door else "permission denied")
         if not wifi_ok:
-            reasons.append("wifi mismatch")
+            reasons.append("network not trusted")
         if not proximity_ok:
-            reasons.append("proximity false")
+            reasons.append("proximity not verified")
         if not zone_ok:
             reasons.append("zone restriction")
 
@@ -238,9 +356,6 @@ def request_access():
     )
     db.session.add(log)
     db.session.commit()
-
-    # Record the attempt for rate limiting (after logging)
-    rate_limiter.record_attempt(user.id, door.id)
 
     # Detect repeated failed attempts
     if not success:
@@ -287,29 +402,21 @@ def request_access():
                     db.session.add(incident)
                     db.session.commit()
 
-                    # Notify resident (requires Notification model)
                     resident = User.query.filter_by(
                         unit_number=unit,
                         role='resident'
                     ).first()
 
                     if resident:
-                        # TODO: Create Notification model and uncomment
-                        # notification = Notification(
-                        #     user_id=resident.id,
-                        #     incident_id=incident.id,
-                        #     message=f"Security alert: {recent_failures} failed attempts on your unit door ({door.name}) within 10 minutes.",
-                        #     status='queued'
-                        # )
-                        # db.session.add(notification)
-                        # db.session.commit()
-                        print(f"📩 Notification would be queued for {resident.email}")
+                        notify(resident, "Security alert: repeated failed attempts on your unit",
+                               f"Security alert ({incident.incident_type}): {incident.attempt_count} failed attempts on "
+                               f"{door.name} (unit {unit}) at {incident.last_attempt_time:%Y-%m-%d %H:%M} UTC.", incident.id)
 
     # Final response
     if success:
         return jsonify({"message": "Door unlocked", "access_granted": True}), 200
     else:
-        return jsonify({"error": "Access denied", "access_granted": False}), 403
+        return jsonify({"error": "Access denied", "reason": failure_reason, "access_granted": False}), 403
 
 @web_bp.route("/api/notifications")
 @login_required
@@ -360,54 +467,61 @@ def incident_view(incident_id):
 
 @web_bp.route("/incident-list")
 @login_required
-@role_required('management')
+@role_required('management', 'concierge')
 def incident_list():
-    incidents = Incident.query.order_by(Incident.created_at.desc()).all()
-    return render_template("incident_list.html", incidents=incidents)
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
+    query, errors = filter_by_dates(Incident.query, Incident.created_at, start_date, end_date)
+    incidents = query.order_by(Incident.created_at.desc()).all()
+    open_count = sum(1 for i in incidents if i.status == 'open')
+    return render_template("incident_list.html", incidents=incidents, open_count=open_count,
+                           start_date=start_date, end_date=end_date, errors=errors)
+
+@web_bp.route("/incidents/<int:incident_id>/acknowledge", methods=["POST"])
+@login_required
+@role_required('management', 'concierge')
+def acknowledge_incident(incident_id):
+    incident = Incident.query.get_or_404(incident_id)
+    if incident.status == 'open':
+        incident.status = 'acknowledged'
+        incident.acknowledged_by = session['user_id']
+        incident.acknowledged_at = datetime.utcnow()
+        db.session.commit()
+    return redirect(url_for("web.dashboard" if request.form.get("next") == "dashboard" else "web.incident_list"))
 
 @web_bp.route("/emergency-override", methods=["GET", "POST"])
 @login_required
 @role_required('management')
 def emergency_override():
+    doors = Door.query.all()
     if request.method == "GET":
-        doors = Door.query.all()
         return render_template("emergency_override.html", doors=doors)
 
-    # POST: execute override
-    door_id = request.form.get("door_id")
-    reason = request.form.get("reason")
-    confirm = request.form.get("confirm")
-
-    if not door_id or not reason:
-        flash("Door and reason are required.", "error")
-        return redirect(url_for("web.emergency_override"))
-
-    if confirm != "yes":
-        flash("You must confirm the override.", "error")
-        return redirect(url_for("web.emergency_override"))
-
-    door = Door.query.get(door_id)
+    door = Door.query.get(request.form.get("door_id", type=int) or 0)
+    reason = (request.form.get("reason") or "").strip()
     if not door:
-        flash("Door not found.", "error")
-        return redirect(url_for("web.emergency_override"))
+        return render_template("emergency_override.html", doors=doors, error="Select a valid door."), 400
+    if not reason:
+        return render_template("emergency_override.html", doors=doors, error="A reason is required for every override."), 400
+    if request.form.get("confirm") != "yes":
+        return render_template("emergency_override.html", doors=doors, error="You must confirm the override."), 400
 
-    # Log the override
-    audit = AuditLog(
-        user_id=session.get('user_id'),
-        action="emergency_override",
-        details=f"Emergency override executed on door '{door.name}' (ID {door.id}). Reason: {reason}",
-        performed_by=session.get('user_id')
-    )
-    db.session.add(audit)
+    user = User.query.get(session['user_id'])
+    if not user.check_password(request.form.get("password") or ""):
+        db.session.add(AuditLog(user_id=user.id, performed_by=user.id, action="override_denied", door_id=door.id,
+                                reason=reason, details="Re-authentication failed"))
+        db.session.commit()
+        return render_template("emergency_override.html", doors=doors, error="Password incorrect. Override refused."), 403
+
+    db.session.add(AuditLog(user_id=user.id, performed_by=user.id, action="emergency_override", door_id=door.id,
+                            reason=reason, details=f"Emergency override executed on door '{door.name}'"))
     db.session.commit()
-
-    # Simulate unlocking (in real system, call hardware API here)
-    flash(f"✅ Emergency override executed for door '{door.name}'. Reason: {reason}", "success")
-    return redirect(url_for("web.dashboard"))
+    return render_template("emergency_override.html", doors=doors, success=f"Emergency override executed for door '{door.name}'.")
 
 # API endpoints for dashboard
 @web_bp.route("/api/dashboard/stats")
 @login_required
+@role_required('management', 'concierge')
 def dashboard_stats():
     week_ago = datetime.utcnow() - timedelta(days=7)
     return jsonify({
@@ -417,11 +531,13 @@ def dashboard_stats():
         "recent_users": User.query.filter(User.created_at >= week_ago).count(),
         "management_count": User.query.filter_by(role="management").count(),
         "concierge_count": User.query.filter_by(role="concierge").count(),
-        "resident_count": User.query.filter_by(role="resident").count()
+        "resident_count": User.query.filter_by(role="resident").count(),
+        "role_counts": dict(db.session.query(User.role, db.func.count(User.id)).group_by(User.role).all())
     })
 
 @web_bp.route("/api/dashboard/recent-users")
 @login_required
+@role_required('management', 'concierge')
 def recent_users_api():
     users = User.query.order_by(User.created_at.desc()).limit(5).all()
     result = []
@@ -443,11 +559,12 @@ def recent_users_api():
 
 @web_bp.route("/users")
 @login_required
+@role_required('management', 'concierge')
 def users_list():
-    users = User.query.all()
-    return render_template("users.html", users=users)
+    query = User.query if session['user_role'] == 'management' else User.query.filter(User.role.in_(CREATABLE_ROLES['concierge']))
+    return render_template("users.html", users=query.all())
 
-@web_bp.route("/users/toggle/<int:user_id>")
+@web_bp.route("/users/toggle/<int:user_id>", methods=["POST"])
 @login_required
 @role_required('management')
 def toggle_user(user_id):
@@ -474,6 +591,24 @@ def toggle_user(user_id):
 
 
 
+@web_bp.route("/door-controls")
+@login_required
+@role_required('management', 'concierge')
+def door_controls():
+    doors = Door.query.filter_by(is_active=True).order_by(Door.name).all()
+    return render_template("door_controls.html", doors=doors)
+
+@web_bp.route("/doors/<int:door_id>/<any(lock, unlock):action>", methods=["POST"])
+@login_required
+@role_required('management', 'concierge')
+def set_door_lock(door_id, action):
+    door = Door.query.get_or_404(door_id)
+    door.is_locked = action == 'lock'
+    db.session.add(AuditLog(user_id=session['user_id'], performed_by=session['user_id'], action=f"door_{action}",
+                            door_id=door.id, details=f"Door '{door.name}' {action}ed from the front desk"))
+    db.session.commit()
+    return redirect(url_for("web.dashboard" if request.form.get("next") == "dashboard" else "web.door_controls"))
+
 @web_bp.route("/doors")
 @login_required
 @role_required('management')
@@ -489,7 +624,7 @@ def list_doors():
 @role_required('management', 'concierge')
 def create_user():
     current_user_role = session.get('user_role')
-    allowed_roles = ['resident'] if current_user_role == 'concierge' else ['concierge', 'resident']
+    allowed_roles = CREATABLE_ROLES[current_user_role]
 
     if request.method == "GET":
         return render_template("create_user.html", allowed_roles=allowed_roles)
@@ -508,12 +643,17 @@ def create_user():
     if User.query.filter_by(email=email).first():
         return render_template("create_user.html", error="User already exists", allowed_roles=allowed_roles)
 
-    if current_user_role == 'concierge' and role != 'resident':
-        return render_template(
-            "create_user.html",
-            error="Concierge can only create resident accounts",
-            allowed_roles=['resident']
-        )
+    if role not in allowed_roles:
+        return render_template("create_user.html", error=f"You can't create {role} accounts", allowed_roles=allowed_roles)
+
+    access_expires_at = None
+    if role == 'guest':
+        try:
+            access_expires_at = datetime.strptime(request.form.get("access_expires_at", ""), '%Y-%m-%d') + timedelta(hours=23, minutes=59, seconds=59)
+        except ValueError:
+            return render_template("create_user.html", error="Guests need an access end date", allowed_roles=allowed_roles)
+        if access_expires_at < datetime.utcnow():
+            return render_template("create_user.html", error="The access end date must be in the future", allowed_roles=allowed_roles)
 
     password = generate_password()
     username = generate_username(first_name, last_name)
@@ -562,7 +702,8 @@ def create_user():
         unit_number=unit_number,
         floor=floor,
         door_code=door_code,
-        door_id=unit_door.id if unit_door else None
+        door_id=unit_door.id if unit_door else None,
+        access_expires_at=access_expires_at
     )
     user.set_password(password)
 
@@ -585,7 +726,8 @@ def create_user():
         "temp_password": password,
         "unit_number": unit_number,
         "door_code": door_code,
-        "floor": floor
+        "floor": floor,
+        "access_expires_at": access_expires_at
     }
 
     return render_template(
@@ -606,16 +748,26 @@ def forgot_password():
         user.reset_token = secrets.token_urlsafe(32)
         user.reset_token_expiry = datetime.utcnow() + timedelta(hours=1)
         db.session.commit()
-        current_app.logger.info("Password reset link for %s: %s", user.email, url_for("web.reset_password_with_token", token=user.reset_token, _external=True))
+        link = url_for("web.reset_password_with_token", token=user.reset_token, _external=True)
+        if send_email(user.email, "Gatekeeper password reset", f"Reset your password within 1 hour: {link}") is None:
+            current_app.logger.info("Password reset link for %s: %s", user.email, link)
 
     return render_template("forgot_password.html", success="If an account exists for that email, a reset link has been sent.")
+
+@web_bp.route("/logs/verify")
+@login_required
+@role_required('management')
+def verify_logs():
+    return jsonify(verify_log_chain())
 
 @web_bp.route("/audit")
 @login_required
 @role_required('management')
 def audit_logs():
-    logs = AuditLog.query.order_by(AuditLog.timestamp.desc()).all()
-    return render_template("audit_logs.html", logs=logs)
+    action = request.args.get('action')
+    query = AuditLog.query.filter_by(action=action) if action else AuditLog.query
+    actions = [a for (a,) in db.session.query(AuditLog.action).distinct().order_by(AuditLog.action)]
+    return render_template("audit_logs.html", logs=query.order_by(AuditLog.timestamp.desc()).all(), actions=actions, action=action)
 
 @web_bp.route("/reset-password/<token>", methods=["GET", "POST"])
 def reset_password_with_token(token):
@@ -642,7 +794,7 @@ def reset_password_with_token(token):
 
 @web_bp.route("/simulate")
 @login_required
-@role_required('resident')
+@role_required('resident', 'guest', 'cleaner')
 def simulate():
     user_id = session.get('user_id')
     user = User.query.get(user_id)
@@ -659,15 +811,31 @@ def simulate():
         door_code=user.door_code,
         unit_door_id=user.door_id,          # from the user's door relation
         main_door_id=main_door_id,
+        role=user.role,
+        access_expires_at=user.access_expires_at,
         jwt_token=session.get("jwt_token")
     )
+
+@access_bp.route('/beacon/<int:door_id>')
+@jwt_required()
+def door_beacon(door_id):
+    if not on_building_network(request.remote_addr):
+        return jsonify({"error": "network not trusted"}), 403
+    door = Door.query.filter_by(id=door_id, is_active=True).first()
+    if not door:
+        return jsonify({"error": "Door not found"}), 404
+    return jsonify({"door_id": door.id, "proximity_token": issue_proximity_token(door.id),
+                    "expires_in": current_app.config["PROXIMITY_TOKEN_SECONDS"]})
 
 @access_bp.route('/elevator/call', methods=['POST'])
 @jwt_required()
 def call_elevator():
-    user_id = get_jwt_identity()
-    user = User.query.get(user_id)
-    if not user or user.role != 'resident':
+    user = User.query.get(get_jwt_identity())
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    if account_status_error(user):
+        return jsonify({"error": "Access denied"}), 403
+    if user.role != 'resident':
         return jsonify({"error": "Only residents can use elevator"}), 403
     return jsonify({"message": "Elevator summoned", "floor": user.floor}), 200
 
@@ -681,7 +849,12 @@ def profile():
     if not user:
         session.clear()
         return redirect(url_for('web.login'))
-    return render_template("profile.html", user=user)
+    notifications = Notification.query.filter_by(user_id=user.id).order_by(Notification.created_at.desc()).all()
+    unread = sum(1 for n in notifications if not n.is_read)
+    page = render_template("profile.html", user=user, notifications=notifications, unread=unread)
+    Notification.query.filter_by(user_id=user.id, is_read=False).update({"is_read": True})
+    db.session.commit()
+    return page
 
 @web_bp.route("/reset-password", methods=["GET", "POST"])
 @login_required
@@ -699,8 +872,8 @@ def reset_password():
     if new_password != confirm_password:
         return render_template("reset_password.html", error="New passwords don't match")
     
-    if len(new_password) < 6:
-        return render_template("reset_password.html", error="Password must be at least 6 characters")
+    if len(new_password) < 8:
+        return render_template("reset_password.html", error="Password must be at least 8 characters")
     
     user_id = session.get('user_id')
     user = User.query.get(user_id)
@@ -729,10 +902,23 @@ def health():
         print(f"Error type: {type(e).__name__}")
         print(f"Error message: {e}")
         print("="*50)
-    return jsonify({'server': 'healthy', 'database': db_status, 'network': 'healthy'})
+    network_status = check_network()
+    overall = 'down' if db_status == 'unhealthy' else 'degraded' if network_status == 'unhealthy' else 'healthy'
+    return jsonify({'status': overall, 'server': 'healthy', 'database': db_status, 'network': network_status})
 
 
-@web_bp.route("/unlock-user/<int:user_id>")
+def check_network():
+    host = current_app.config.get("NETWORK_CHECK_HOST")
+    if not host:
+        return 'unknown'
+    try:
+        with socket.create_connection((host, current_app.config["NETWORK_CHECK_PORT"]), timeout=1):
+            return 'healthy'
+    except OSError:
+        return 'unhealthy'
+
+
+@web_bp.route("/unlock-user/<int:user_id>", methods=["POST"])
 @login_required
 @role_required('management')
 def unlock_user(user_id):
@@ -758,42 +944,23 @@ def incidents():
     # Get date filters from query string (optional)
     start_date = request.args.get('start_date')
     end_date = request.args.get('end_date')
+    door_id = request.args.get('door_id', type=int)
 
-    query = AccessLog.query
+    query = db.session.query(AccessLog, User, Door).outerjoin(User, AccessLog.user_id == User.id).outerjoin(Door, AccessLog.door_id == Door.id)
+    query, errors = filter_by_dates(query, AccessLog.timestamp, start_date, end_date)
 
-    if start_date:
-        try:
-            start = datetime.strptime(start_date, '%Y-%m-%d')
-            query = query.filter(AccessLog.timestamp >= start)
-        except ValueError:
-            flash("Invalid start date format. Use YYYY-MM-DD.", "error")
+    if door_id:
+        query = query.filter(AccessLog.door_id == door_id)
 
-    if end_date:
-        try:
-            end = datetime.strptime(end_date + ' 23:59:59', '%Y-%m-%d %H:%M:%S')
-            query = query.filter(AccessLog.timestamp <= end)
-        except ValueError:
-            flash("Invalid end date format. Use YYYY-MM-DD.", "error")
-
-    # Order by most recent first
-    logs = query.order_by(AccessLog.timestamp.desc()).all()
-
-    # For each log, add human‑readable reason
-    for log in logs:
-        user = User.query.get(log.user_id)
-        door = Door.query.get(log.door_id)
+    logs = []
+    for log, user, door in query.order_by(AccessLog.timestamp.desc()).all():
+        logs.append(log)
         log.user_name = f"{user.first_name} {user.last_name}" if user else "Unknown"
         log.door_name = door.name if door else "Unknown"
-        log.reason = []
-        if not log.wifi_verified:
-            log.reason.append("Wi‑Fi mismatch")
-        if not log.proximity_verified:
-            log.reason.append("proximity false")
-        if log.success is False and log.wifi_verified and log.proximity_verified:
-            log.reason.append("permission denied")
-        log.reason_str = ", ".join(log.reason) if log.reason else "Success"
+        log.reason_str = failure_summary(log)
 
-    return render_template("incidents.html", logs=logs, start_date=start_date, end_date=end_date)
+    return render_template("incidents.html", logs=logs, start_date=start_date, end_date=end_date,
+                           door_id=door_id, doors=Door.query.order_by(Door.name).all(), errors=errors)
 
 
 @web_bp.route("/profile/incidents")
@@ -807,14 +974,7 @@ def my_incidents():
     for log in logs:
         door = Door.query.get(log.door_id)
         log.door_name = door.name if door else "Unknown"
-        log.reason = []
-        if not log.wifi_verified:
-            log.reason.append("Wi-Fi mismatch")
-        if not log.proximity_verified:
-            log.reason.append("proximity false")
-        if not log.success and log.wifi_verified and log.proximity_verified:
-            log.reason.append("permission denied")
-        log.reason_str = ", ".join(log.reason) if log.reason else "Success"
+        log.reason_str = failure_summary(log)
 
     return render_template("my_incidents.html", logs=logs)
 @web_bp.route("/zones")

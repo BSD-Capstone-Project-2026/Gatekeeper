@@ -1,0 +1,213 @@
+.quick-log .card-body {
+    display: grid;
+    gap: 0.85rem;
+    padding: 1rem;
+}
+
+.quick-log-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+}
+
+.quick-log-row .form-control {
+    flex: 1 1 220px;
+}
+
+.quick-log-row .unit-input {
+    flex: 0 0 110px;
+    font-weight: 600;
+    text-align: center;
+    text-transform: uppercase;
+}
+
+.chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+
+.chip {
+    padding: 0.35rem 0.9rem;
+    border-radius: 999px;
+    background: var(--app-fill);
+    color: var(--app-text);
+    font-size: 0.85rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.2s ease, color 0.2s ease;
+}
+
+.btn-check:checked + .chip {
+    background: rgb(var(--bs-primary-rgb));
+    color: #ffffff;
+}
+
+.unit-pill {
+    display: inline-block;
+    min-width: 2.75rem;
+    padding: 0.15rem 0.55rem;
+    border-radius: 8px;
+    background: rgba(var(--bs-primary-rgb), 0.12);
+    color: var(--app-accent-text);
+    font-weight: 700;
+    text-align: center;
+}
+
+.package-row {
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    padding: 0.85rem 1rem;
+}
+
+.carrier-icon {
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    border-radius: 10px;
+    background: rgba(var(--bs-warning-rgb), 0.18);
+    color: var(--app-orange-text);
+}
+
+.package-row.is-done {
+    opacity: 0.75;
+}
+
+.toggle-row > span {
+    width: auto;
+}
+
+.filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.filter-bar > .form-control,
+.filter-bar > .form-select {
+    flex: 0 1 150px;
+    border-radius: 12px;
+}
+
+.filter-bar .search-field {
+    min-width: 200px;
+}
+
+.timeline {
+    display: grid;
+    gap: 0.75rem;
+}
+
+.timeline-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.75rem;
+}
+
+.timeline-avatar {
+    flex-shrink: 0;
+    width: 38px;
+    height: 38px;
+    font-size: 1rem;
+}
+
+.chip-static {
+    padding: 0.1rem 0.6rem;
+    font-size: 0.75rem;
+    cursor: default;
+}
+
+.timeline-item.is-handover .card {
+    box-shadow: inset 3px 0 0 rgb(var(--bs-warning-rgb)), var(--app-shadow);
+}
+
+.handover-state {
+    display: block;
+    margin-top: 0.4rem;
+    color: var(--app-orange-text);
+}
+
+.handover-card {
+    box-shadow: inset 4px 0 0 rgb(var(--bs-warning-rgb)), var(--app-shadow);
+}
+
+.key-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.9rem;
+    padding: 0.85rem 1rem;
+}
+
+.key-row.is-overdue {
+    background: rgba(var(--bs-danger-rgb), 0.06);
+}
+
+.key-icon {
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    border-radius: 10px;
+    background: rgba(var(--bs-primary-rgb), 0.12);
+    color: var(--app-accent-text);
+}
+
+.key-row.is-overdue .key-icon {
+    background: rgba(var(--bs-danger-rgb), 0.14);
+    color: var(--app-red-text);
+}
+
+.key-name {
+    width: 11rem;
+}
+
+.item-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 1rem;
+}
+
+.item-card .card-body {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.35rem;
+    height: 100%;
+    padding: 1.1rem;
+}
+
+.item-icon {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    margin-bottom: 0.4rem;
+    border-radius: 12px;
+    background: rgba(var(--bs-info-rgb), 0.16);
+    color: var(--app-accent-text);
+    font-size: 1.2rem;
+}
+
+.item-notes {
+    margin: 0.25rem 0 0.5rem;
+    padding: 0.5rem 0.7rem;
+    border-radius: 10px;
+    background: var(--app-fill);
+    font-size: 0.85rem;
+}
+
+.inset-row > span {
+    white-space: nowrap;
+}
+
+.move-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.9rem;
+}
