@@ -88,7 +88,7 @@ def create_app(config=Config):
         db.create_all()
         add_missing_columns()
         seal_existing_logs()
-        if app.config.get("TESTING"):
+        if app.config.get("TESTING") or app.config.get("APP_ENV") == "production":
             return app
 
         # ----- Users -----
